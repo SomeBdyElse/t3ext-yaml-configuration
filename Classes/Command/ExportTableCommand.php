@@ -11,6 +11,7 @@ namespace Supseven\YamlConfiguration\Command;
  */
 
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Types\TextType;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Exception\RuntimeException;
 use Symfony\Component\Console\Input\InputArgument;
@@ -38,6 +39,8 @@ class ExportTableCommand extends AbstractTableCommand
      * @var array
      */
     protected $skipColumns = [];
+
+    protected bool $skipDefaults = false;
 
     /**
      * Columns to explode in the result
@@ -92,6 +95,7 @@ class ExportTableCommand extends AbstractTableCommand
     {
         parent::initialize($input, $output);
         $this->setSkipColumns(GeneralUtility::trimExplode(',', $input->getOption('skip-columns'), true));
+        $this->skipDefaults = (bool)$input->getOption('skip-defaults');
         $this->setExplodeColumns(GeneralUtility::trimExplode(',', $input->getOption('explode-columns'), true));
         if ($input->getOption('use-only-columns')) {
             $this->setUseOnlyColumns(GeneralUtility::trimExplode(',', $input->getOption('use-only-columns'), true));
@@ -134,6 +138,12 @@ class ExportTableCommand extends AbstractTableCommand
                 InputOption::VALUE_OPTIONAL,
                 'A comma separated list of column names to skip',
                 self::EXPORT_SKIP_COLUMNS_DEFAULT
+            )
+            ->addOption(
+                'skip-defaults',
+                null,
+                InputOption::VALUE_NONE,
+                'Skip column values that match their database defaults'
             )
             ->addOption(
                 'explode-columns',
@@ -234,6 +244,12 @@ class ExportTableCommand extends AbstractTableCommand
             ->fetchAllAssociative();
         // Rows were found in the table
         if (!empty($rows)) {
+            $tableColumns = [];
+            if ($this->skipDefaults) {
+                foreach ($result->getConnection()->createSchemaManager()->listTableColumns($table) as $column) {
+                    $tableColumns[$column->getName()] = $column;
+                }
+            }
             $explodedResult = [];
             foreach ($rows as $row) {
                 $explodedRow = [];
@@ -246,6 +262,26 @@ class ExportTableCommand extends AbstractTableCommand
                     } elseif (\in_array($column, $skipColumns, true)) {
                         // The column is skipped if it's name is found in $this->skipColumns.
                         continue;
+                    }
+
+                    if ($this->skipDefaults) {
+                        $columnDefinition = $tableColumns[$column];
+                        $defaultValue = $columnDefinition->getDefault();
+                        // TYPO3 stores empty text fields as '', even when the schema default is NULL.
+                        if ($value === '' && $defaultValue === null && $columnDefinition->getType() instanceof TextType) {
+                            continue;
+                        }
+                        // Drivers may return numeric defaults and values with different PHP types.
+                        // Keep NULL distinct from an empty string or zero.
+                        if (
+                            $value === $defaultValue
+                            || (
+                                $value !== null && $defaultValue !== null
+                                && (string)$value === (string)$defaultValue
+                            )
+                        ) {
+                            continue;
+                        }
                     }
 
                     // Pass non-string values and non-special cases ​​as they are
@@ -339,12 +375,13 @@ class ExportTableCommand extends AbstractTableCommand
     {
         $io->title($this->getName());
         $io->table(
-            ['Table', 'File', 'Skipped Columns <comment>*</comment>', 'Use only Columns', 'Incl. deleted', 'Incl. hidden', 'Indent Level <comment>*</comment>'],
+            ['Table', 'File', 'Skipped Columns <comment>*</comment>', 'Skip defaults', 'Use only Columns', 'Incl. deleted', 'Incl. hidden', 'Indent Level <comment>*</comment>'],
             [
                 [
                     $this->table,
                     !empty($this->file) ? $this->file : '(<info>no path given</info>)',
                     $input->getOption('skip-columns'),
+                    $input->getOption('skip-defaults') ? 'yes' : 'no',
                     $input->getOption('use-only-columns') ?? 'no',
                     $input->getOption('include-deleted') ? 'yes' : 'no',
                     $input->getOption('include-hidden') ? 'yes' : 'no',
